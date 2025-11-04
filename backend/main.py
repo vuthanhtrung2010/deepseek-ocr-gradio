@@ -96,7 +96,7 @@ def build_prompt(
 ) -> str:
     """Build the prompt based on mode"""
     parts: List[str] = ["<image>"]
-    mode_requires_grounding = mode in {"find_ref", "layout_map", "pii_redact"}
+    mode_requires_grounding = mode in {"find_ref", "layout_map", "pii_redact", "markdown"}
     if grounding or mode_requires_grounding:
         parts.append("<|grounding|>")
 
@@ -165,18 +165,87 @@ DET_BLOCK = re.compile(
     re.DOTALL,
 )
 
-def clean_grounding_text(text: str) -> str:
-    """Remove grounding tags from text for display, keeping labels"""
-    # Replace <|ref|>label<|/ref|><|det|>[...any nested lists...]<|/det|> with just the label
-    cleaned = re.sub(
-        r"<\|ref\|>(.*?)<\|/ref\|>\s*<\|det\|>\s*\[.*\]\s*<\|/det\|>",
-        r"\1",
-        text,
-        flags=re.DOTALL,
-    )
-    # Also remove any standalone grounding tags
-    cleaned = re.sub(r"<\|grounding\|>", "", cleaned)
-    return cleaned.strip()
+def clean_grounding_text(text: str, include_images: bool = False, remove_labels: bool = False) -> str:
+    """Remove grounding tags from text for display, keeping or removing labels based on options"""
+    pattern = r'(<\|ref\|>(.*?)<\|/ref\|><\|det\|>(.*?)<\|/det\|>)'
+    matches = re.findall(pattern, text, re.DOTALL)
+    img_num = 0
+    
+    for match in matches:
+        # Check if this is an image reference
+        if '<|ref|>image<|/ref|>' in match[0]:
+            if include_images:
+                # Replace with placeholder for later embedding
+                text = text.replace(match[0], f'\n\n**[Figure {img_num + 1}]**\n\n', 1)
+                img_num += 1
+            else:
+                # Remove image references entirely
+                text = text.replace(match[0], '', 1)
+        else:
+            # For non-image labels
+            if remove_labels:
+                # Remove the entire grounding block
+                text = text.replace(match[0], '', 1)
+            else:
+                # Keep just the label text
+                text = text.replace(match[0], match[1], 1)
+    
+    # Remove any standalone grounding tags
+    text = re.sub(r"<\|grounding\|>", "", text)
+    return text.strip()
+
+def extract_and_encode_images(image_path: str, text: str, image_width: int, image_height: int) -> tuple[List[str], str]:
+    """Extract image regions from bounding boxes and return base64-encoded images with updated markdown"""
+    import base64
+    from io import BytesIO
+    
+    # Find all image references
+    pattern = r'(<\|ref\|>image<\|/ref\|><\|det\|>(.*?)<\|/det\|>)'
+    matches = re.findall(pattern, text, re.DOTALL)
+    
+    if not matches:
+        return [], text
+    
+    try:
+        img = Image.open(image_path)
+        crops_b64 = []
+        
+        for match in matches:
+            coords_str = match[1].strip()
+            try:
+                import ast
+                parsed = ast.literal_eval(coords_str)
+                
+                # Normalize to list of lists
+                if isinstance(parsed, list) and len(parsed) == 4 and all(isinstance(n, (int, float)) for n in parsed):
+                    box_coords = [parsed]
+                elif isinstance(parsed, list):
+                    box_coords = parsed
+                else:
+                    continue
+                
+                # Extract first box for this image reference
+                if box_coords:
+                    box = box_coords[0]
+                    x1 = int(float(box[0]) / 999 * image_width)
+                    y1 = int(float(box[1]) / 999 * image_height)
+                    x2 = int(float(box[2]) / 999 * image_width)
+                    y2 = int(float(box[3]) / 999 * image_height)
+                    
+                    # Crop and encode
+                    cropped = img.crop((x1, y1, x2, y2))
+                    buf = BytesIO()
+                    cropped.save(buf, format="PNG")
+                    b64_str = base64.b64encode(buf.getvalue()).decode()
+                    crops_b64.append(b64_str)
+            except Exception as e:
+                print(f"⚠️ Failed to extract image: {e}")
+                continue
+        
+        return crops_b64, text
+    except Exception as e:
+        print(f"❌ Image extraction failed: {e}")
+        return [], text
 
 def parse_detections(text: str, image_width: int, image_height: int) -> List[Dict[str, Any]]:
     """Parse grounding boxes from text and scale from 0-999 normalized coords to actual image dimensions
@@ -339,8 +408,23 @@ async def ocr_inference(
         # Parse grounding boxes with proper coordinate scaling
         boxes = parse_detections(text, orig_w or 1, orig_h or 1) if ("<|det|>" in text or "<|ref|>" in text) else []
         
-        # Clean grounding tags from display text, but keep the labels
-        display_text = clean_grounding_text(text) if ("<|ref|>" in text or "<|grounding|>" in text) else text
+        # Handle markdown mode with image extraction
+        embedded_images = []
+        if mode == "markdown" and orig_w and orig_h:
+            # Extract and encode images
+            embedded_images, text = extract_and_encode_images(tmp_img, text, orig_w, orig_h)
+            
+            # Clean grounding tags, keeping image placeholders
+            display_text = clean_grounding_text(text, include_images=True, remove_labels=True)
+            
+            # Embed base64 images into markdown
+            for idx, img_b64 in enumerate(embedded_images, 1):
+                placeholder = f"**[Figure {idx}]**"
+                img_md = f"![Figure {idx}](data:image/png;base64,{img_b64})"
+                display_text = display_text.replace(placeholder, img_md, 1)
+        else:
+            # Clean grounding tags from display text, but keep the labels
+            display_text = clean_grounding_text(text) if ("<|ref|>" in text or "<|grounding|>" in text) else text
         
         # If display text is empty after cleaning but we have boxes, show the labels
         if not display_text and boxes:
@@ -351,10 +435,11 @@ async def ocr_inference(
             "text": display_text,
             "raw_text": text,  # Include raw model output for debugging
             "boxes": boxes,
+            "embedded_images": embedded_images if mode == "markdown" else [],
             "image_dims": {"w": orig_w, "h": orig_h},
             "metadata": {
                 "mode": mode,
-                "grounding": grounding or (mode in {"find_ref","layout_map","pii_redact"}),
+                "grounding": grounding or (mode in {"find_ref","layout_map","pii_redact","markdown"}),
                 "base_size": base_size,
                 "image_size": image_size,
                 "crop_mode": crop_mode
